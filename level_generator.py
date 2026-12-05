@@ -1,17 +1,82 @@
+"""TODO: build a canonical level using the injected terrain generator."""
+
 import random
 from collections import deque
-
 from src.api import (
     ArtifactDefinition, CharacterDefinition, EnemyDefinition, GenerationFailure,
     LevelDefinition, LevelSpecification, Position, TerrainGeneratorContract,
 )
 
-# up, down, left, right as (row change, column change)
 DIRECTIONS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
 
+class FloorMap:
+    def __init__(self, terrain):
+        self.cells = []
+        for row in range(terrain.rows):
+            for column in range(terrain.columns):
+                cell = Position(row, column)
+                if terrain.is_traversable(cell):
+                    self.cells.append(cell)
+
+        self.graph = {}
+        for cell in self.cells:
+            neighbors = []
+            for row_change, column_change in DIRECTIONS:
+                neighbor = Position(cell.row + row_change, cell.column + column_change)
+                if terrain.is_traversable(neighbor):
+                    neighbors.append(neighbor)
+            self.graph[cell] = neighbors
+
+    def bfs(self, start, closed_step=None):
+        """Breadth-first search with a queue. Returns (distance, parent).
+
+        closed_step = (a, b) is one step that may not be used, or None.
+        """
+        distance = {start: 0}
+        parent = {start: None}
+        queue = deque()
+        queue.append(start)
+
+        while len(queue) > 0:
+            cell = queue.popleft()
+            for neighbor in self.graph[cell]:
+                if neighbor in distance:
+                    continue
+                if closed_step is not None:
+                    if (cell, neighbor) == closed_step or (neighbor, cell) == closed_step:
+                        continue
+                distance[neighbor] = distance[cell] + 1
+                parent[neighbor] = cell
+                queue.append(neighbor)
+        return distance, parent
+
+    def reachable(self, start):
+        """Depth-first search with a stack. Returns every cell we can walk to."""
+        stack = [start]
+        seen = {start}
+        found = []
+
+        while len(stack) > 0:
+            cell = stack.pop()
+            found.append(cell)
+            for neighbor in self.graph[cell]:
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    stack.append(neighbor)
+        return found
+
+    def path(self, parent, target):
+        """Follow the parents back to the start. Returns the cells from start to target."""
+        route = [target]
+        while parent[route[-1]] is not None:
+            route.append(parent[route[-1]])
+        route.reverse()
+        return route
+
+
 class LevelGenerator:
-    """Uses the terrain generator that is given to it."""
+    """Uses the terrain generator that is given to it (composition)."""
 
     def __init__(self, terrain_generator: TerrainGeneratorContract) -> None:
         self._terrain_generator = terrain_generator
@@ -23,19 +88,19 @@ class LevelGenerator:
             terrain = self._terrain_generator.generate_terrain(
                 specification.terrain_spec, seed + attempt
             )
+            floor_map = FloorMap(terrain)
 
-            picked = self.pick_start_and_exit(terrain, specification, rng)
+            picked = self.pick_start_and_exit(floor_map, specification, rng)
             if picked is None:
                 continue
             start, exit_cell, route = picked
 
-            # the route has (moves + 1) cells, and EXIT is one more action than moves
             if len(route) > specification.max_turns:
                 continue
-            if not self.shape_is_ok(terrain, specification, start, exit_cell, route):
+            if not self.shape_is_ok(floor_map, specification, start, exit_cell, route):
                 continue
 
-            placed = self.place_things(terrain, specification, start, exit_cell, rng)
+            placed = self.place_things(floor_map, specification, start, exit_cell, rng)
             if placed is None:
                 continue
             artifacts, enemies = placed
@@ -54,34 +119,30 @@ class LevelGenerator:
 
         raise GenerationFailure("LevelGenerator", "no valid level found")
 
-    def pick_start_and_exit(self, terrain, spec, rng):
+    def pick_start_and_exit(self, floor_map, spec, rng):
         """Returns (start, exit, route) or None. The route is a list of cells."""
-        floor = self.floor_cells(terrain)
-        if len(floor) < 2:
+        if len(floor_map.cells) < 2:
             return None
 
-        # start at the end of a path (a dead end) if there is one
         dead_ends = []
-        for cell in floor:
-            if len(self.floor_neighbors(terrain, cell)) == 1:
+        for cell in floor_map.cells:
+            if len(floor_map.graph[cell]) == 1:
                 dead_ends.append(cell)
         if len(dead_ends) > 0:
             start = rng.choice(dead_ends)
         else:
-            start = rng.choice(floor)
+            start = rng.choice(floor_map.cells)
 
-        distance, parent = self.bfs(terrain, start, None)
+        distance, parent = floor_map.bfs(start)
 
-        # the exit: a different cell, with a route length that is allowed
         fewest = max(1, spec.min_route_moves)
         allowed = []
-        for cell in floor:
+        for cell in floor_map.cells:
             if cell in distance and fewest <= distance[cell] <= spec.max_route_moves:
                 allowed.append(cell)
         if len(allowed) == 0:
             return None
 
-        # take the farthest one, so the start and exit are "opposite"
         farthest = 0
         for cell in allowed:
             if distance[cell] > farthest:
@@ -92,45 +153,36 @@ class LevelGenerator:
                 far_cells.append(cell)
         exit_cell = rng.choice(far_cells)
 
-        route = [exit_cell]
-        while parent[route[-1]] is not None:
-            route.append(parent[route[-1]])
-        route.reverse()
-        return start, exit_cell, route
+        return start, exit_cell, floor_map.path(parent, exit_cell)
 
-    def shape_is_ok(self, terrain, spec, start, exit_cell, route):
-        floor = self.floor_cells(terrain)
-
-        # branch tiles = floor cells that are not on the route
-        if len(floor) - len(route) < spec.min_branch_tiles:
+    def shape_is_ok(self, floor_map, spec, start, exit_cell, route):
+        if len(floor_map.cells) - len(route) < spec.min_branch_tiles:
             return False
 
-        # dead ends = floor cells with one neighbor (start and exit do not count)
         dead_ends = 0
-        for cell in floor:
+        for cell in floor_map.cells:
             if cell == start or cell == exit_cell:
                 continue
-            if len(self.floor_neighbors(terrain, cell)) == 1:
+            if len(floor_map.graph[cell]) == 1:
                 dead_ends = dead_ends + 1
         if dead_ends > spec.max_dead_end_tiles:
             return False
 
         if spec.require_alternate_path:
-            # is there still a way to the exit if one step of the route is closed?
             found = False
             for i in range(len(route) - 1):
                 closed = (route[i], route[i + 1])
-                distance, parent = self.bfs(terrain, start, closed)
+                distance, parent = floor_map.bfs(start, closed)
                 if exit_cell in distance:
                     found = True
             if not found:
                 return False
         return True
 
-    def place_things(self, terrain, spec, start, exit_cell, rng):
+    def place_things(self, floor_map, spec, start, exit_cell, rng):
         """Returns (artifacts, enemies) or None if there is no room."""
         free = []
-        for cell in self.floor_cells(terrain):
+        for cell in floor_map.reachable(start):
             if not spec.allow_entities_on_endpoints and (cell == start or cell == exit_cell):
                 continue
             free.append(cell)
@@ -159,41 +211,3 @@ class LevelGenerator:
             enemies.append(EnemyDefinition("enemy_" + str(i + 1), cell, penalty))
 
         return artifacts, enemies
-
-    def floor_cells(self, terrain):
-        cells = []
-        for row in range(terrain.rows):
-            for column in range(terrain.columns):
-                cell = Position(row, column)
-                if terrain.is_traversable(cell):
-                    cells.append(cell)
-        return cells
-
-    def floor_neighbors(self, terrain, cell):
-        neighbors = []
-        for row_change, column_change in DIRECTIONS:
-            neighbor = Position(cell.row + row_change, cell.column + column_change)
-            if terrain.is_traversable(neighbor):
-                neighbors.append(neighbor)
-        return neighbors
-
-    def bfs(self, terrain, start, closed_step):
-        """Returns (moves to each cell, the cell we came from).
-        closed_step = (a, b) is a step that may not be used, or None."""
-        distance = {start: 0}
-        parent = {start: None}
-        queue = deque()
-        queue.append(start)
-
-        while len(queue) > 0:
-            cell = queue.popleft()
-            for neighbor in self.floor_neighbors(terrain, cell):
-                if neighbor in distance:
-                    continue
-                if closed_step is not None:
-                    if (cell, neighbor) == closed_step or (neighbor, cell) == closed_step:
-                        continue
-                distance[neighbor] = distance[cell] + 1
-                parent[neighbor] = cell
-                queue.append(neighbor)
-        return distance, parent
