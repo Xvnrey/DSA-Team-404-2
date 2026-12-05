@@ -1,12 +1,11 @@
 """TODO: implement initial artifact data; introductory gameplay has no artifacts."""
 from src.api import ArtifactDefinition, Position
- 
- 
+
+
 class Artifact:
     """Expose read-only canonical identity, position, and nonnegative value."""
- 
+
     def __init__(self, artifact_id: str, position: Position, value: int) -> None:
-        # ArtifactDefinition checks all three values for us.
         self._data = ArtifactDefinition(artifact_id, position, value)
  
     @property
