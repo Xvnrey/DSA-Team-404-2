@@ -1,44 +1,23 @@
+"""TODO: generate canonical terrain deterministically from specification and seed."""
 import random
+from abc import ABC, abstractmethod
 
 from src.api import GenerationFailure, Terrain, TerrainGenerationSpec, TerrainTopology
 
-# up, down, left, right as (row change, column change)
 DIRECTIONS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
 
-class TerrainGenerator:
-    """Same inputs always give the same map, so nothing is stored here."""
+class Shape(ABC):
 
-    def __init__(self) -> None:
-        pass
+    @abstractmethod
+    def carve(self, grid, spec, rng):
+        """Change some wall cells ("#") of the grid into floor cells (".")."""
 
-    def generate_terrain(self, specification: TerrainGenerationSpec, seed: int) -> Terrain:
-        rng = random.Random(seed)  # same seed = same random numbers
 
-        # grid[row][column], all walls at first
-        grid = []
-        for row in range(specification.rows):
-            grid.append(["#"] * specification.columns)
+class StraightPath(Shape):
 
-        topology = specification.topology
-        if topology == TerrainTopology.STRAIGHT_PATH:
-            self.make_straight_path(grid, specification, rng)
-        elif topology == TerrainTopology.BENT_PATH:
-            self.make_bent_path(grid, specification, rng)
-        elif topology == TerrainTopology.BRANCHING_TREE:
-            self.grow_floor(grid, specification, rng, True)
-        elif topology == TerrainTopology.GENERAL:
-            self.grow_floor(grid, specification, rng, False)
-        else:
-            raise GenerationFailure("TerrainGenerator", "unknown topology")
-
-        rows = []
-        for line in grid:
-            rows.append("".join(line))
-        return Terrain(tuple(rows))
-
-    def make_straight_path(self, grid, spec, rng):
-        shortest = max(spec.min_open_tiles, 2)  # at least a start and an exit
+    def carve(self, grid, spec, rng):
+        shortest = max(spec.min_open_tiles, 2)  
         longest_across = min(spec.max_open_tiles, spec.columns)
         longest_down = min(spec.max_open_tiles, spec.rows)
 
@@ -65,9 +44,10 @@ class TerrainGenerator:
             for i in range(length):
                 grid[first + i][column] = "."
 
-    def make_bent_path(self, grid, spec, rng):
-        # An L shape: one line across (wide cells) and one line down (tall cells).
-        # They share the corner cell, so the floor count is wide + tall - 1.
+
+class BentPath(Shape):
+
+    def carve(self, grid, spec, rng):
         shapes = []
         for wide in range(2, spec.columns + 1):
             for tall in range(2, spec.rows + 1):
@@ -80,7 +60,6 @@ class TerrainGenerator:
         top = rng.randrange(spec.rows - tall + 1)
         left = rng.randrange(spec.columns - wide + 1)
 
-        # the corner can be at either end of each line
         corner_row = rng.choice([top, top + tall - 1])
         corner_column = rng.choice([left, left + wide - 1])
 
@@ -89,24 +68,29 @@ class TerrainGenerator:
         for i in range(tall):
             grid[top + i][corner_column] = "."
 
-    def grow_floor(self, grid, spec, rng, is_tree):
-        """Start with one floor cell and keep adding a cell next to the floor.
 
-        is_tree = True: a new cell may touch the floor in only ONE place,
-        so there are no loops. is_tree = False: loops are allowed.
-        """
+class GrowingShape(Shape):
+
+    @abstractmethod
+    def can_add(self, touching):
+        """touching = how many floor cells the new cell would touch."""
+
+    def is_good(self, cells):
+        return True
+
+    def carve(self, grid, spec, rng):
         fewest = spec.min_open_tiles
         if fewest < 2 <= spec.max_open_tiles:
             fewest = 2
 
         for attempt in range(spec.max_attempts):
             wanted = rng.randint(fewest, spec.max_open_tiles)
-            cells = self.try_grow(spec, rng, wanted, is_tree)
+            cells = self.grow(spec, rng, wanted)
 
             if len(cells) < fewest:
-                continue  # got stuck, try again
-            if is_tree and len(cells) >= 4 and not self.has_branch(cells):
-                continue  # a tree should have a branch, try again
+                continue  
+            if not self.is_good(cells):
+                continue  
 
             for row, column in cells:
                 grid[row][column] = "."
@@ -114,7 +98,7 @@ class TerrainGenerator:
 
         raise GenerationFailure("TerrainGenerator", "could not grow the terrain")
 
-    def try_grow(self, spec, rng, wanted, is_tree):
+    def grow(self, spec, rng, wanted):
         """Returns a list of (row, column) floor cells."""
         if wanted == 0:
             return []
@@ -130,10 +114,10 @@ class TerrainGenerator:
                     if (row, column) in floor:
                         continue
                     touching = self.count_touching(floor, row, column)
-                    if touching == 1 or (touching > 1 and not is_tree):
+                    if self.can_add(touching):
                         options.append((row, column))
             if len(options) == 0:
-                break  # nowhere left to grow
+                break  
 
             new_cell = rng.choice(options)
             cells.append(new_cell)
@@ -148,10 +132,58 @@ class TerrainGenerator:
                 count = count + 1
         return count
 
+
+class BranchingTree(GrowingShape):
+    """Floor that branches but never makes a loop."""
+
+    def can_add(self, touching):
+        return touching == 1 
+
+    def is_good(self, cells):
+        if len(cells) < 4:
+            return True
+        return self.has_branch(cells)
+
     def has_branch(self, cells):
-        """True if some cell has 3 or more floor neighbors."""
         floor = set(cells)
         for row, column in cells:
             if self.count_touching(floor, row, column) >= 3:
                 return True
         return False
+
+
+class GeneralArea(GrowingShape):
+    """Any connected floor. Loops are allowed."""
+
+    def can_add(self, touching):
+        return touching >= 1
+
+
+class TerrainGenerator:
+    """Same inputs always give the same map. It only HAS shape makers (composition)."""
+
+    def __init__(self) -> None:
+        self._shapes = {
+            TerrainTopology.STRAIGHT_PATH: StraightPath(),
+            TerrainTopology.BENT_PATH: BentPath(),
+            TerrainTopology.BRANCHING_TREE: BranchingTree(),
+            TerrainTopology.GENERAL: GeneralArea(),
+        }
+
+    def generate_terrain(self, specification: TerrainGenerationSpec, seed: int) -> Terrain:
+        rng = random.Random(seed)
+
+        shape = self._shapes.get(specification.topology)
+        if shape is None:
+            raise GenerationFailure("TerrainGenerator", "unknown topology")
+
+        grid = []
+        for row in range(specification.rows):
+            grid.append(["#"] * specification.columns)
+
+        shape.carve(grid, specification, rng)  
+
+        rows = []
+        for line in grid:
+            rows.append("".join(line))
+        return Terrain(tuple(rows))
