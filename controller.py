@@ -1,9 +1,9 @@
+"""TODO: select one public action from each immutable world observation."""
 
+from abc import ABC, abstractmethod
 from collections import deque
 
 from src.api import Position, WorldAction, WorldActionType
-
-# each move with its (row change, column change)
 MOVES = [
     (WorldActionType.MOVE_NORTH, -1, 0),
     (WorldActionType.MOVE_SOUTH, 1, 0),
@@ -12,22 +12,119 @@ MOVES = [
 ]
 
 
+def reconstruct_path(parent, target):
+    """Follow the parents back to the start. Returns the cells from start to target."""
+    path = [target]
+    while parent[path[-1]] is not None:
+        path.append(parent[path[-1]])
+    path.reverse()
+    return path
+
+
+class PathFinder(ABC):
+    """Parent class. It finds the path with the fewest moves using BFS.
+
+    The child classes only decide which cells may be entered (can_enter).
+    """
+
+    def __init__(self, graph):
+        self.graph = graph  
+    @abstractmethod
+    def can_enter(self, cell, enemies):
+        """True if the path may go through this cell."""
+
+    def find_path(self, start, goal, enemies):
+        """Returns the list of cells from start to goal, or None."""
+        parent = {start: None}  
+        queue = deque()
+        queue.append(start)
+
+        while len(queue) > 0:
+            cell = queue.popleft()
+            if cell == goal:
+                break
+            for neighbor in self.graph.get(cell, []):
+                if neighbor in parent:
+                    continue
+                if not self.can_enter(neighbor, enemies):
+                    continue
+                parent[neighbor] = cell
+                queue.append(neighbor)
+
+        if goal not in parent:
+            return None
+        return reconstruct_path(parent, goal)
+
+
+class CarefulPathFinder(PathFinder):
+    """Goes around the enemies."""
+
+    def can_enter(self, cell, enemies):
+        return cell not in enemies
+
+
+class BoldPathFinder(PathFinder):
+    """Goes straight through the enemies (we will ENGAGE them)."""
+
+    def can_enter(self, cell, enemies):
+        return True
+
+
 class AgentController:
     """A new controller is made for each run."""
 
     def __init__(self) -> None:
-        pass
+        self.graph = None   
+        self.careful = None
+        self.bold = None
+        self.exit_distance = None 
+
+    def make_graph(self, state):
+        """Build the adjacency list of the floor (Module 7)."""
+        terrain = state.level.terrain
+        graph = {}
+        for row in range(terrain.rows):
+            for column in range(terrain.columns):
+                cell = Position(row, column)
+                if not state.is_traversable(cell):
+                    continue
+                neighbors = []
+                for move, row_change, column_change in MOVES:
+                    neighbor = Position(row + row_change, column + column_change)
+                    if state.is_traversable(neighbor):
+                        neighbors.append(neighbor)
+                graph[cell] = neighbors
+
+        self.graph = graph
+        self.careful = CarefulPathFinder(graph)
+        self.bold = BoldPathFinder(graph)
+        self.exit_distance = self.distances_from(state.exit_position)
+
+    def distances_from(self, goal):
+        """BFS from the goal. Tells how many moves every floor cell is from it."""
+        distance = {goal: 0}
+        queue = deque()
+        queue.append(goal)
+        while len(queue) > 0:
+            cell = queue.popleft()
+            for neighbor in self.graph.get(cell, []):
+                if neighbor not in distance:
+                    distance[neighbor] = distance[cell] + 1
+                    queue.append(neighbor)
+        return distance
 
     def choose_action(self, state, agent_id: str) -> WorldAction:
+        if self.graph is None:
+            self.make_graph(state)
+
         here = state.agent_position
         exit_cell = state.exit_position
 
-        # the cheapest way to the exit, without any reward
+    
         direct = self.find_route(state, here, exit_cell)
         if direct is None:
             return WorldAction.wait()
 
-        # is a reward worth it?
         best = self.pick_reward(state, here, direct)
 
         if best is not None:
@@ -42,7 +139,6 @@ class AgentController:
         action = self.take_step(state, route[0])
         return self.keep_safe(state, action)
 
-    # ----- rewards -----
 
     def pick_reward(self, state, here, direct):
         """Return (reward, route to it) for the best reward, or None."""
@@ -55,8 +151,7 @@ class AgentController:
 
         spent = self.cost_so_far(state)
         direct_cost = direct[1]
-        lost_direct = self.points_lost(state, spent + direct_cost + 1)  # +1 for EXIT
-
+        lost_direct = self.points_lost(state, spent + direct_cost + 1)  
         best = None
         best_profit = -1
         for reward in state.level.artifacts:
@@ -68,12 +163,12 @@ class AgentController:
             if to_reward is None or to_exit is None:
                 continue
 
-            # not enough actions left for the detour?
+            
             actions = to_reward[2] + 1 + to_exit[2] + 1
             if state.turn + actions > limit:
                 continue
 
-            total_cost = spent + to_reward[1] + 1 + to_exit[1] + 1  # +1 COLLECT, +1 EXIT
+            total_cost = spent + to_reward[1] + 1 + to_exit[1] + 1 
             lost = self.points_lost(state, total_cost)
             profit = reward.value - (lost - lost_direct)
 
@@ -97,67 +192,35 @@ class AgentController:
             extra = 0
         return state.deduction_rate * extra
 
-    # ----- routes -----
 
     def find_route(self, state, start, goal):
         """Return (path, cost, actions) or None.
 
-        Two paths are tried: one that goes around the enemies and one that goes
-        through them. The cheaper one is used.
+        Both path finders are asked (polymorphism). BFS counts only moves, so we
+        add the enemy costs ourselves and use the cheaper path.
         """
         enemies = self.enemies_on_map(state)
 
-        options = []
-        path = self.bfs(state, start, goal, enemies, False)
-        if path is not None:
-            options.append(path)
+        finders = [self.careful]
         if len(enemies) > 0 and WorldActionType.ENGAGE in state.allowed_actions:
-            path = self.bfs(state, start, goal, enemies, True)
-            if path is not None:
-                options.append(path)
+            finders.append(self.bold)
 
         best = None
-        for path in options:
+        for finder in finders:
+            path = finder.find_path(start, goal, enemies)
+            if path is None:
+                continue
+
             moves = len(path) - 1
             cost = moves
             actions = moves
             for cell in path[1:]:
                 if cell in enemies:
-                    cost = cost + 1 + enemies[cell].encounter_penalty  # ENGAGE + penalty
-                    actions = actions + 1                              # ENGAGE
+                    cost = cost + 1 + enemies[cell].encounter_penalty  
+                    actions = actions + 1                              
             if best is None or cost < best[1]:
                 best = (path, cost, actions)
         return best
-
-    def bfs(self, state, start, goal, enemies, can_pass_enemies):
-        """Breadth-first search with a queue. Returns the list of cells from start to goal."""
-        parent = {start: None}
-        queue = deque()
-        queue.append(start)
-
-        while len(queue) > 0:
-            cell = queue.popleft()
-            if cell == goal:
-                break
-            for move, row_change, column_change in MOVES:
-                neighbor = Position(cell.row + row_change, cell.column + column_change)
-                if neighbor in parent:
-                    continue
-                if not state.is_traversable(neighbor):
-                    continue
-                if neighbor in enemies and not can_pass_enemies:
-                    continue
-                parent[neighbor] = cell
-                queue.append(neighbor)
-
-        if goal not in parent:
-            return None
-
-        path = [goal]
-        while parent[path[-1]] is not None:
-            path.append(parent[path[-1]])
-        path.reverse()
-        return path
 
     def enemies_on_map(self, state):
         """A dictionary of cell -> enemy for the standing enemies that are still alive."""
@@ -174,7 +237,6 @@ class AgentController:
             enemies[enemy.position] = enemy
         return enemies
 
-    # ----- one step -----
 
     def take_step(self, state, path):
         """Do the first step of the path: ENGAGE an enemy in the way, or move."""
@@ -189,7 +251,6 @@ class AgentController:
             if Position(here.row + row_change, here.column + column_change) == next_cell:
                 return WorldAction(move)
 
-    # ----- moving enemies (patrols) -----
 
     def patrol_cells(self, state):
         """Cells where a patrol is now or will be after the next action."""
@@ -210,7 +271,8 @@ class AgentController:
         return here
 
     def keep_safe(self, state, action):
-        """If a patrol would hit us, wait or step aside instead."""
+        """If a patrol would hit us, wait. If waiting is not safe, step to the
+        safe cell that is closest to the exit, so we do not wander in circles."""
         if action.action_type == WorldActionType.EXIT:
             return action
         danger = self.patrol_cells(state)
@@ -218,16 +280,24 @@ class AgentController:
         if self.cell_after(here, action) not in danger:
             return action
 
+        if here not in danger and WorldActionType.WAIT in state.allowed_actions:
+            return WorldAction.wait()
+
         enemies = self.enemies_on_map(state)
-        options = [WorldAction.wait()]
+        best_move = None
+        best_distance = None
         for move, row_change, column_change in MOVES:
-            options.append(WorldAction(move))
-        for option in options:
-            cell = self.cell_after(here, option)
-            if cell in danger:
+            cell = Position(here.row + row_change, here.column + column_change)
+            if cell in danger or cell in enemies:
                 continue
-            if option.action_type != WorldActionType.WAIT:
-                if not state.is_traversable(cell) or cell in enemies:
-                    continue
-            return option
-        return action
+            if not state.is_traversable(cell):
+                continue
+            distance = self.exit_distance.get(cell)
+            if distance is None:
+                continue
+            if best_distance is None or distance < best_distance:
+                best_move = move
+                best_distance = distance
+        if best_move is None:
+            return action
+        return WorldAction(best_move)
